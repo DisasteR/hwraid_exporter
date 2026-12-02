@@ -3,109 +3,125 @@
 name: release
 
 # Publication sur un tag de version (vX.Y.Z) seulement, après la suite CI
-# complète sur le commit tagué. Une version publiée n'est jamais remplacée :
-# si l'image existe déjà pour ce commit (publication interrompue), seule la
-# publication GitHub est terminée ; pour un autre commit, refus.
+# complète sur le commit tagué. L'image est construite dans un registre interne
+# au job, essayée et extraite là, et seule cette empreinte est copiée vers
+# ghcr.io (scripts/publication.sh). Une version publiée n'est jamais remplacée :
+# si l'image existe déjà pour ce commit (publication interrompue), la
+# publication est terminée ; pour un autre commit, refus.
+#
+# Lancé à la main (workflow_dispatch), le job rehearse répète les mêmes étapes
+# avec des droits en lecture seule et sans jeton, ghcr.io remplacé par un second
+# dépôt du registre du job.
 on:
   push:
     tags: ['v*.*.*']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref_name }}
+  # L'événement fait partie du groupe : une répétition n'évince jamais une
+  # publication en attente.
+  group: release-${{ github.event_name }}-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
-  publish:
+  rehearse:
+    if: github.event_name == 'workflow_dispatch'
     needs: ci
     runs-on: ubuntu-24.04
     permissions:
-      contents: write # publication GitHub (binaire, SHA-256)
-      packages: write # image GHCR
+      contents: read
+    services:
+      registry:
+        image: registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+        ports: ["5000:5000"]
     env:
-      IMAGE: ghcr.io/disaster/hwraid_exporter
+      STAGE: localhost:5000/hwraid_exporter
+      PUB: localhost:5000/hwraid_exporter-publiee
+      TAG: v0.0.0
+      REV: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Constructeur (BuildKit épinglé, accès au registre du job)
+        run: |
+          docker buildx create --use --name release --driver docker-container \
+            --driver-opt network=host --driver-opt image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - run: sh scripts/publication.sh check
+      - name: État du registre
+        id: state
+        # Affectation d'abord : un échec du script arrête alors l'étape
+        # (echo "$(...)" le masquerait).
+        run: |
+          mode=$(sh scripts/publication.sh state)
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - if: steps.state.outputs.mode == 'new'
+        run: sh scripts/publication.sh build
+      - run: sh scripts/publication.sh verify
+      - run: sh scripts/publication.sh publish
+      - run: sh scripts/publication.sh notes
+      - name: Nouvelle lecture de l'état (chemin de reprise)
+        run: |
+          mode=$(sh scripts/publication.sh state)
+          test "$mode" = resume
+
+  publish:
+    if: github.event_name == 'push'
+    needs: ci
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # publication GitHub
+      packages: write # ghcr.io
+    services:
+      registry: # préparation : l'image est construite et essayée ici avant ghcr.io
+        image: registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+        ports: ["5000:5000"]
+    env:
+      PUBLISH: true
+      STAGE: localhost:5000/hwraid_exporter
+      PUB: ghcr.io/disaster/hwraid_exporter
       TAG: ${{ github.ref_name }}
+      REV: ${{ github.sha }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-
-      - name: Tag de version sur main
+      - name: Constructeur (BuildKit épinglé, accès au registre de préparation)
+        # BuildKit écrit l'image et sa provenance : épinglé, comme le générateur
+        # de SBOM (scripts/publication.sh) ; hors Dependabot, à la main.
         run: |
-          echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-          grep -q "^## $TAG " CHANGELOG.md
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "la publication GitHub $TAG existe déjà" >&2; exit 1
-          fi
-
+          docker buildx create --use --name release --driver docker-container \
+            --driver-opt network=host --driver-opt image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - name: Connexion à GHCR
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Tag, main, CHANGELOG, pas encore de publication
+        run: sh scripts/publication.sh check
       - name: État du registre
-        id: registry
+        id: state
         run: |
-          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          if out=$(docker manifest inspect "$IMAGE:$TAG" 2>&1); then
-            docker pull -q "$IMAGE:$TAG"
-            rev=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE:$TAG")
-            if [ "$rev" != "$GITHUB_SHA" ]; then
-              echo "$IMAGE:$TAG existe pour le commit $rev, pas $GITHUB_SHA : refus" >&2; exit 1
-            fi
-            echo "image déjà publiée pour ce commit : reprise"
-            echo "mode=resume" >> "$GITHUB_OUTPUT"
-          elif echo "$out" | grep -qiE 'manifest unknown|not found'; then
-            echo "mode=new" >> "$GITHUB_OUTPUT"
-          else
-            echo "réponse inattendue du registre : $out" >&2; exit 1
-          fi
-
-      - name: Construction
-        if: steps.registry.outputs.mode == 'new'
-        run: docker build --build-arg VERSION="$TAG" --build-arg REVISION="$GITHUB_SHA" -t "$IMAGE:$TAG" .
-
-      - name: Essai de l'image au profil du NAS (sans carte)
+          mode=$(sh scripts/publication.sh state)
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: Construction dans le registre de préparation
+        if: steps.state.outputs.mode == 'new'
+        run: sh scripts/publication.sh build
+      - name: Essai au profil du NAS, binaire et SHA-256 depuis cette empreinte
+        run: sh scripts/publication.sh verify
+      - name: Copie de l'empreinte essayée vers ghcr.io et tag
         run: |
-          docker run -d --name hw --read-only \
-            --cap-drop ALL --cap-add MKNOD --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add SYS_RAWIO \
-            --device-cgroup-rule 'c *:* r' --security-opt no-new-privileges \
-            -p 127.0.0.1:9800:9799 "$IMAGE:$TAG"
-          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:9800/metrics > m.txt 2>/dev/null && grep -q '^hwraid_snapshot_ready 1$' m.txt && break; sleep 0.5; done
-          docker logs hw; cat m.txt
-          grep -qx 'hwraid_snapshot_ready 1' m.txt
-          grep -q "^hwraid_exporter_build_info{version=\"$TAG\",revision=\"$GITHUB_SHA\"," m.txt
-          pid=$(docker inspect -f '{{.State.Pid}}' hw)
-          grep -qE '^Uid:\s+65534\s+65534\s+65534\s+65534$' /proc/$pid/status
-          grep -qE '^NoNewPrivs:\s+1$' /proc/$pid/status
-          docker rm -f hw
-
-      - name: Binaire de l'image et somme SHA-256
-        run: |
-          mkdir -p dist
-          id=$(docker create "$IMAGE:$TAG")
-          docker cp "$id:/hwraid-exporter" "dist/hwraid-exporter-$TAG-linux-amd64"
-          # Licences de ce qui est compilé dans le binaire (mêmes fichiers
-          # que /licenses dans l'image), distribuées avec lui.
-          docker cp "$id:/licenses" dist/licenses
-          docker rm "$id"
-          test -f dist/licenses/hwraid_exporter/LICENSE && test -f dist/licenses/go/LICENSE
-          tar -C dist -czf "dist/hwraid-exporter-$TAG-licenses.tar.gz" licenses
-          test "$(dist/hwraid-exporter-$TAG-linux-amd64 version)" = "$TAG"
-          # Unité systemd du tag, pour une installation sans les sources.
-          cp deploy/systemd/hwraid-exporter.service dist/hwraid-exporter.service
-          (cd dist && sha256sum hwraid-exporter-*-linux-amd64 hwraid-exporter-*-licenses.tar.gz hwraid-exporter.service > SHA256SUMS && cat SHA256SUMS)
-
-      - name: Publication de l'image
-        if: steps.registry.outputs.mode == 'new'
-        run: docker push "$IMAGE:$TAG"
-
+          sh scripts/publication.sh tagged
+          sh scripts/publication.sh publish
+      - name: Notes de publication
+        run: sh scripts/publication.sh notes
       - name: Publication GitHub
         run: |
-          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$TAG")
-          awk -v t="## $TAG " 'index($0, t) == 1 {f = 1; next} /^## / {f = 0} f' CHANGELOG.md > notes.md
-          printf '\nImage : `%s`\n' "$digest" >> notes.md
-          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md \
-            "dist/hwraid-exporter-$TAG-linux-amd64" "dist/hwraid-exporter-$TAG-licenses.tar.gz" dist/hwraid-exporter.service dist/SHA256SUMS
+          sh scripts/publication.sh tagged
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file dist/notes.md \
+            "dist/hwraid-exporter-$TAG-linux-amd64" "dist/hwraid-exporter-$TAG-licenses.tar.gz" \
+            dist/hwraid-exporter.service dist/SHA256SUMS

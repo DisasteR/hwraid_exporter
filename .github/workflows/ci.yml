@@ -35,7 +35,9 @@ jobs:
         run: sh scripts/check-license-headers.sh
 
       - name: Format
-        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+        run: |
+          out=$(gofmt -l .)
+          test -z "$out" || { echo "$out"; exit 1; }
 
       - name: Outil de capture fibcap
         run: sh tools/fibcap/test.sh
@@ -126,7 +128,8 @@ jobs:
         run: |
           CGO_ENABLED=0 go build -o dist/ioplprobe ./tools/ioplprobe
           prof="$PWD/deploy/docker/seccomp.json"
-          echo "profil par défaut : $(docker run --rm --cap-drop ALL --cap-add SYS_RAWIO -v "$PWD/dist/ioplprobe:/p:ro" "$ALPINE_IMAGE" /p)"
+          def=$(docker run --rm --cap-drop ALL --cap-add SYS_RAWIO -v "$PWD/dist/ioplprobe:/p:ro" "$ALPINE_IMAGE" /p)
+          echo "profil par défaut : $def"
           out=$(docker run --rm --cap-drop ALL --cap-add SYS_RAWIO --security-opt seccomp="$prof" -v "$PWD/dist/ioplprobe:/p:ro" "$ALPINE_IMAGE" /p)
           echo "profil de l'exporter : $out"
           case "$out" in denied*) ;; *) echo "iopl permis sous le profil de l'exporter" >&2; exit 1 ;; esac
