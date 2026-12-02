@@ -25,7 +25,8 @@
 #   verify   essai au profil du NAS (sans carte), binaire, licences, unité systemd, SHA256SUMS
 #   publish  tague TAG dans PUB sur l'empreinte essayée (idempotent)
 #   notes    notes de publication : section du CHANGELOG et empreinte de l'image
-#   tagged   le tag git distant désigne toujours REV (juste avant la publication GitHub)
+#   tagged   le tag git distant désigne toujours REV, et pas de publication GitHub (juste avant
+#            la copie vers PUB et juste avant la publication GitHub)
 set -eu
 step=${1:?usage : publication.sh check|state|build|verify|publish|notes|tagged}
 : "${STAGE:?}" "${PUB:?}" "${TAG:?}" "${REV:?}"
@@ -65,6 +66,41 @@ amd64_digest() {
 	esac
 }
 
+# no_release : échoue si une publication GitHub, brouillon compris, existe pour TAG, ou si une
+# des trois sources ne répond pas. La liste REST des publications est servie depuis un cache
+# (plus de 9 min de retard observées le 2026-12-02 après une publication) : la lecture directe
+# du tag (publiée seulement) et la liste GraphQL triée par date de création (brouillons
+# compris ; à jour le 2026-12-02, alors que la même liste sans tri explicite était aussi en
+# retard) la complètent. Une source qui voit TAG suffit ; une erreur n'est jamais prise pour
+# une absence (pas de gh release view, qui peut changer une erreur du serveur en « release not
+# found »).
+no_release() {
+	if gh api "repos/{owner}/{repo}/releases/tags/$TAG" --jq .tag_name >/dev/null 2>"$OUT/release.err"; then
+		die "la publication GitHub $TAG existe déjà"
+	fi
+	grep -q '(HTTP 404)' "$OUT/release.err" ||
+		die "lecture impossible de la publication GitHub $TAG : $(cat "$OUT/release.err")"
+	repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner) || die "dépôt GitHub illisible"
+	# shellcheck disable=SC2016 # variables GraphQL, pas du shell
+	gql=$(gh api graphql --paginate -f owner="${repo%%/*}" -f name="${repo#*/}" -f query='
+query($owner: String!, $name: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    releases(first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes { tagName isDraft }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}' --jq ".data.repository.releases.nodes[] | select(.tagName == \"$TAG\") | .isDraft") ||
+		die "lecture impossible des publications GitHub (GraphQL)"
+	rest=$(gh api --paginate 'repos/{owner}/{repo}/releases' --jq ".[] | select(.tag_name == \"$TAG\") | .draft") ||
+		die "lecture impossible des publications GitHub"
+	case "$gql $rest" in
+	*true*) die "un brouillon de publication GitHub $TAG existe (envoi interrompu) : le supprimer, puis relancer" ;;
+	*false*) die "la publication GitHub $TAG existe déjà" ;;
+	esac
+	[ -z "$gql$rest" ] || die "réponse inattendue sur les publications GitHub $TAG : $gql $rest"
+}
+
 # revision DÉPÔT EMPREINTE : label org.opencontainers.image.revision d'un manifeste.
 revision() {
 	docker pull -q "$1@$2" >/dev/null || die "téléchargement impossible de $1@$2"
@@ -80,12 +116,7 @@ check)
 	[ "$tagrev" = "$REV" ] || die "le tag $TAG désigne $tagrev, pas $REV"
 	git merge-base --is-ancestor "$REV" origin/main || die "$REV n'est pas sur main"
 	grep -q "^## $TAG " CHANGELOG.md || die "pas d'entrée ## $TAG dans CHANGELOG.md"
-	# La liste des publications comprend les brouillons ; toute erreur HTTP fait échouer la
-	# commande (gh release view peut changer une erreur du serveur en « release not found »).
-	draft=$(gh api --paginate 'repos/{owner}/{repo}/releases' --jq ".[] | select(.tag_name == \"$TAG\") | .draft") ||
-		die "lecture impossible des publications GitHub"
-	[ "$draft" = true ] && die "un brouillon de publication GitHub $TAG existe (envoi interrompu) : le supprimer, puis relancer"
-	[ -z "$draft" ] || die "la publication GitHub $TAG existe déjà"
+	no_release
 	;;
 state)
 	rc=0
@@ -188,6 +219,7 @@ tagged)
 	remote=$(echo "$refs" | awk -v p="refs/tags/$TAG^{}" '$2 == p {print $1}')
 	[ -n "$remote" ] || remote=$(echo "$refs" | awk -v p="refs/tags/$TAG" '$2 == p {print $1}')
 	[ "$remote" = "$REV" ] || die "le tag distant $TAG désigne maintenant $remote, pas $REV"
+	no_release
 	;;
 *)
 	die "étape inconnue : $step"
