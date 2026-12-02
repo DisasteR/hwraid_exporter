@@ -765,6 +765,9 @@ func TestReadPagedStopsNonNominalOpen(t *testing.T) {
 		"0xe2 sous la marque 0xc8": {func() *fakeFirmware {
 			return &fakeFirmware{payload: make([]byte, 0x1000), openCode: 0xe2, openMark: 0xc8}
 		}, true},
+		"0xe2, clôture 0xc5": {func() *fakeFirmware {
+			return &fakeFirmware{payload: make([]byte, 0x1000), openCode: 0xe2, stopMark: aacraid.MarkClosedOther}
+		}, true},
 		"ligne 4, total nul": {func() *fakeFirmware { return &fakeFirmware{payload: []byte{}} }, true},
 		"ligne 6, code 0xdb": {func() *fakeFirmware { return &fakeFirmware{payload: make([]byte, 0x1000), openCode: 0xdb} }, true},
 		"mot 7 différent du total": {func() *fakeFirmware {
@@ -788,6 +791,13 @@ func TestReadPagedStopsNonNominalOpen(t *testing.T) {
 				data, err := d.ReadPaged(context.Background(), aacraid.ReadContainerInfo, 0, 0, func([]byte) int { return aacraid.ContainerInfoNeed })
 				if err == nil || data != nil || errors.Is(err, allowlist.ErrDenied) {
 					t.Fatalf("ouverture acceptée ou refusée trop tard : %v", err)
+				}
+				// Seul le code 0xe2 clos et confirmé par 0xc6 est un objet
+				// décliné par la carte ; clôture 0xc5, total nul, autre code ou
+				// ouverture non close n'en sont pas (une seule ouverture : pas
+				// de relance, sur le couple validé non plus).
+				if want := tc.stop && f.openCode == 0xe2 && f.stopMark != aacraid.MarkClosedOther; errors.Is(err, aacraid.ErrOpenDeclined) != want {
+					t.Fatalf("objet décliné %v, attendu %v : %v", errors.Is(err, aacraid.ErrOpenDeclined), want, err)
 				}
 				if !tc.stop {
 					if got := f.subs(); !slices.Equal(got, []uint32{234}) {
@@ -1945,7 +1955,10 @@ func TestReadPagedTransferEnd(t *testing.T) {
 			inline(f, 432)
 			return f
 		}, 0, []uint32{234, 83, 83, 83, 83, 83, 83, 83, 83, 83}, true, false, false},
-		"0xe2, clôture confirmée":        {func() *fakeFirmware { return &fakeFirmware{openCode: 0xe2} }, 0x1000, []uint32{234, 84}, false, false, false},
+		"0xe2, clôture confirmée": {func() *fakeFirmware { return &fakeFirmware{openCode: 0xe2} }, 0x1000, []uint32{234, 84}, false, false, false},
+		// Clôture 0xc5 (autre programme sur la carte) : transfert clos, lecture
+		// en échec ordinaire, pas un objet décliné ; aucune relance.
+		"0xe2, clôture 0xc5":             {func() *fakeFirmware { return &fakeFirmware{openCode: 0xe2, stopMark: aacraid.MarkClosedOther} }, 0x1000, []uint32{234, 84}, false, false, false},
 		"0xc8 complet, données rejetées": {func() *fakeFirmware { f := &fakeFirmware{}; inline(f, 432); return f }, 0x2000, []uint32{234, 83, 83, 83, 83, 83, 83, 83, 83, 83}, false, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1967,10 +1980,62 @@ func TestReadPagedTransferEnd(t *testing.T) {
 			if (err == nil) != tc.ok || errors.Is(err, aacraid.ErrTransferUnsettled) != tc.unsettled || errors.Is(err, aacraid.ErrExchange) != tc.exchange {
 				t.Fatalf("err=%v, attendu ok=%v, fin non établie=%v, échec d'échange=%v", err, tc.ok, tc.unsettled, tc.exchange)
 			}
+			// 0xe2 dont la clôture n'est pas confirmée : fin non établie, pas
+			// un objet décliné.
+			if want := name == "0xe2, clôture confirmée"; errors.Is(err, aacraid.ErrOpenDeclined) != want {
+				t.Fatalf("objet décliné %v, attendu %v : %v", errors.Is(err, aacraid.ErrOpenDeclined), want, err)
+			}
 			if got := f.subs(); !slices.Equal(got, tc.subs) {
 				t.Fatalf("séquence %v, attendu %v", got, tc.subs)
 			}
 		})
+	}
+}
+
+// Lecture 248 déclinée, comme sur l'hôte de référence après le retrait à
+// chaud d'un disque (capture fibcap, ARCCONF 2.05 : ouverture 0xc9 / 0xe2,
+// total 0x1000, clôture des mots 2 à 7 de l'ouverture confirmée par 0xc6) :
+// objet décliné, ouverture puis clôture seulement, sur le couple validé comme
+// ailleurs. Clôture 0xc5 : refus ordinaire. Clôture d'un autre transfert :
+// fin non établie, pas un déclin.
+func TestReadPagedDiskInfoDeclined(t *testing.T) {
+	for name, tc := range map[string]struct {
+		f                   func() *fakeFirmware
+		declined, unsettled bool
+	}{
+		"clôture 0xc6":             {func() *fakeFirmware { return &fakeFirmware{openCode: 0xe2} }, true, false},
+		"clôture 0xc5":             {func() *fakeFirmware { return &fakeFirmware{openCode: 0xe2, stopMark: aacraid.MarkClosedOther} }, false, false},
+		"clôture, autre transfert": {func() *fakeFirmware { return &fakeFirmware{openCode: 0xe2, stopXfer: 10} }, false, true},
+	} {
+		for _, validated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, validé %v", name, validated), func(t *testing.T) {
+				f := tc.f()
+				f.payload, f.xfer, f.failAt = make([]byte, 0x1000), 0x42b2, -1
+				f.ioctl(t)
+				d, err := Open("/dev/null", devNull, list(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer d.Close()
+				d.SetValidatedCouple(validated)
+				data, err := d.ReadPaged(context.Background(), aacraid.ReadDiskInfo, 7, 0, func([]byte) int { return aacraid.DiskInventoryNeed })
+				if data != nil || err == nil || errors.Is(err, aacraid.ErrOpenDeclined) != tc.declined || errors.Is(err, aacraid.ErrTransferUnsettled) != tc.unsettled || errors.Is(err, aacraid.ErrExchange) {
+					t.Fatalf("err=%v, attendu déclin=%v, fin non établie=%v", err, tc.declined, tc.unsettled)
+				}
+				if got := f.subs(); !slices.Equal(got, []uint32{248, 84}) {
+					t.Fatalf("séquence %v, attendu l'ouverture 248 puis la clôture", got)
+				}
+				le := binary.LittleEndian
+				if got := le.Uint32(f.requests[0][aacraid.FIBHeaderSize+8:]); got != 7 {
+					t.Fatalf("ouverture pour le disque %d", got)
+				}
+				for k, v := range []uint32{2, 0x54, 0xc9, 0x1000, 0xe2, 0x42b2, 0, 0x1000} {
+					if got := le.Uint32(f.requests[1][aacraid.FIBHeaderSize+4*k:]); got != v {
+						t.Fatalf("clôture, mot %d : %#x, attendu %#x", k, got, v)
+					}
+				}
+			})
+		}
 	}
 }
 

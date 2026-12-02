@@ -324,6 +324,18 @@ var ErrExchange = errors.New("card exchange failed (ioctl, status or echo)")
 // carte pour le cycle : aucune commande ne suit (CDC, section 6.11, règle 2).
 var ErrTransferUnsettled = errors.New("paged transfer end not established")
 
+// ErrOpenDeclined marque une lecture paginée dont l'ouverture porte le code
+// 0xe2 et dont la clôture est confirmée par 0xc6 (pas 0xc5, qui invalide la
+// lecture chez l'outil de référence) : la carte ne rend pas l'objet
+// demandé. Observé sur l'information (248) d'un disque retiré à chaud que la
+// carte garde dans sa liste des disques présents (247) : l'outil de
+// référence (2.05 et 3.07) clôt, passe au disque suivant et affiche ce
+// disque « Failed » (docs/aacraid-interface.md, section 6 bis).
+var ErrOpenDeclined = errors.New("open declined by the card (code 0xe2)")
+
+// Declined indique une ouverture au code 0xe2 (marque 0xc9 ou 0xc8).
+func (r PagedResponse) Declined() bool { return r.Code == codeE2 }
+
 // PagedResponse est l'en-tête de réponse d'une étape de transfert.
 // CodeOK : mot 4 de la réponse d'ouverture d'un transfert (CT_OK, Linux
 // aacraid.h).

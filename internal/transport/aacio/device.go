@@ -626,9 +626,15 @@ func (d *Device) readOnce(ctx context.Context, r aacraid.PagedRead, param, size 
 		// Code 0xe2, total nul ou code autre que CT_OK : clôture sans
 		// morceau, mots repris de la réponse d'ouverture comme l'outil de
 		// référence ; la lecture est en échec, aucune donnée n'est rendue.
-		_, stopErr := d.stopWith(window, r, head, aacraid.StopAfterOpenRequest(head), false)
+		closedOther, stopErr := d.stopWith(window, r, head, aacraid.StopAfterOpenRequest(head), false)
 		if stopErr != nil {
 			return nil, false, fmt.Errorf("read %d: open not nominal (mark %#x, code %#x, size %d); %w", r, head.Mark, head.Code, head.Total, stopErr)
+		}
+		// Objet décliné seulement sur une clôture 0xc6 : une clôture 0xc5
+		// (autre programme sur la carte) invalide la lecture chez l'outil
+		// de référence, elle ne prouve rien sur l'objet.
+		if head.Declined() && !closedOther {
+			return nil, false, fmt.Errorf("read %d: %w (mark %#x, size %d); transfer %#x stopped", r, aacraid.ErrOpenDeclined, head.Mark, head.Total, head.Xfer)
 		}
 		return nil, false, fmt.Errorf("read %d: open not nominal (mark %#x, code %#x, size %d); transfer %#x stopped", r, head.Mark, head.Code, head.Total, head.Xfer)
 	}

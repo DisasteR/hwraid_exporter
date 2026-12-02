@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -1665,6 +1666,306 @@ func TestCollectDiskDeclaredFailed(t *testing.T) {
 		if seen != 2 || len(res.Volumes) != 5 || res.Collected["disk_inventory"] != readable {
 			t.Errorf("248 lisible %v : %+v", readable, res)
 		}
+	}
+}
+
+// withMemberFlags rend une 249 de référence dont les membres qui désignent
+// le disque n portent les drapeaux flags.
+func withMemberFlags(b []byte, n, flags uint32) []byte {
+	for o := 8; o+32 <= len(b); o += 32 {
+		if binary.LittleEndian.Uint32(b[o:]) == n {
+			binary.LittleEndian.PutUint32(b[o+12:], flags)
+		}
+	}
+	return b
+}
+
+// volumeStates rend l'état de chaque volume publié.
+func volumeStates(vs []module.Volume) map[string]string {
+	out := map[string]string{}
+	for _, v := range vs {
+		out[v.ID] = v.State
+	}
+	return out
+}
+
+// referenceVolumes : états des cinq volumes de la configuration de
+// référence, les deux qui contiennent d7 (miroir et assemblage) à state.
+func referenceVolumes(state string) map[string]string {
+	return map[string]string{"1d000000": state, "1d000004": state, "1d000001": "optimal", "1d000002": "optimal", "1d000003": "optimal"}
+}
+
+// Disque retiré à chaud (remplacement de d7 sur l'hôte de référence, captures
+// ARCCONF 2.05 et 3.07 sous fibcap) : la carte garde le disque dans la 247,
+// décline sa 248 à l'ouverture (code 0xe2, clôture 0xc6) et marque son
+// membre mort (0x4) dans la 249. L'outil l'affiche « Failed » et décrit les
+// autres disques. L'exporter publie de même : d7 en panne, sans inventaire ;
+// inventaire, emplacement et état des sept autres disques, collecteurs à 1.
+// Déclin non corroboré (membre en reconstruction : disque neuf posé entre la
+// 248 et la 249 du cycle, numéro réutilisé ; membre normal ; bit inconnu) :
+// l'état de d7 vient de son membre, comme les volumes. Chaque cas est aussi
+// rejoué avec un refus ordinaire de la 248 de d5 (information incomplète :
+// états déduits des membres, inventaire en échec) : même état pour d7.
+func TestCollectDiskDeclined(t *testing.T) {
+	ref := []module.NodeRef{{Path: "/dev/hwraid_exporter/aac0", Dev: 1}}
+	hba := aacraid.HBAInfo{AdapterNumber: 0, Bus: 1, VendorID: 0x9005, DeviceID: 0x028b, SubVendorID: 0x9005, SubSystemID: 0x0301}
+	failed := &module.Disk{ID: "d7", State: "failed", VendorState: "Failed"}
+	for name, tc := range map[string]struct {
+		flags  uint32
+		volume string
+		d7     *module.Disk
+	}{
+		"membre mort":                {aacraid.MemberDead, "degraded", failed},
+		"membre reconstruit":         {aacraid.MemberRebuilding, "degraded_rebuilding", &module.Disk{ID: "d7", State: "rebuilding"}},
+		"membre mort et reconstruit": {aacraid.MemberDead | aacraid.MemberRebuilding, "degraded_rebuilding", &module.Disk{ID: "d7", State: "rebuilding"}},
+		"membre normal":              {0, "optimal", &module.Disk{ID: "d7", State: "online"}},
+		"membre mort, bit inconnu":   {aacraid.MemberDead | 0x8, "unknown", nil},
+	} {
+		for _, refused := range []bool{false, true} {
+			name := fmt.Sprintf("%s, refus de d5 %v", name, refused)
+			d := &fakeDev{info: hba, sup: arcIo, paged: func(r aacraid.PagedRead, p, size uint32) ([]byte, error) {
+				switch {
+				case r == aacraid.ReadDiskInfo && p == 7:
+					return nil, fmt.Errorf("read 248: %w (mark 0xc9, size 4096); transfer 0x42b2 stopped", aacraid.ErrOpenDeclined)
+				case refused && r == aacraid.ReadDiskInfo && p == 5:
+					return nil, errors.New("information refusée")
+				}
+				b, err := referencePaged(r, p, size)
+				if err == nil && r == aacraid.ReadMemberList {
+					b = withMemberFlags(b, 7, tc.flags)
+				}
+				return b, err
+			}}
+			res := withDev(d, nil).Collect(context.Background(), card("0000:01:00.0", "0"), ref)
+			if (res.CollectErr != nil) != refused {
+				t.Errorf("%s : erreur %v", name, res.CollectErr)
+			}
+			for col, want := range map[string]bool{"volumes": true, "disks": true, DiskInventoryCollector: !refused, DiskLocationCollector: !refused} {
+				if res.Collected[col] != want {
+					t.Errorf("%s : collecteur %s à %v", name, col, res.Collected[col])
+				}
+			}
+			if got, want := volumeStates(res.Volumes), referenceVolumes(tc.volume); !maps.Equal(got, want) {
+				t.Errorf("%s : volumes %v, attendu %v", name, got, want)
+			}
+			states := map[string]module.Disk{}
+			for _, dk := range res.Disks {
+				states[dk.ID] = dk
+			}
+			// Déclin non corroboré : état des membres, sans libellé (pas
+			// d'information du disque), dans les deux chemins.
+			want := tc.d7
+			d7, ok := states["d7"]
+			if (want == nil) == ok || (want != nil && d7 != *want) {
+				t.Errorf("%s : d7 %+v (publié %v)", name, d7, ok)
+			}
+			for n := 0; n < 7; n++ {
+				id := fmt.Sprintf("d%d", n)
+				w := module.Disk{ID: id, State: "online", VendorState: "Online"}
+				if refused {
+					w.VendorState = ""
+				}
+				if states[id] != w {
+					t.Errorf("%s : %s %+v", name, id, states[id])
+				}
+			}
+			inv := map[string]bool{}
+			for _, i := range res.DiskInventory {
+				inv[i.ID] = true
+			}
+			locs := map[string]bool{}
+			for _, l := range res.DiskLocations {
+				locs[l.ID] = true
+			}
+			wantInv := 7
+			if refused {
+				wantInv = 0
+			}
+			if len(inv) != wantInv || inv["d7"] || len(locs) != wantInv || locs["d7"] {
+				t.Errorf("%s : inventaire %v, emplacements %v", name, inv, locs)
+			}
+		}
+	}
+}
+
+// Carte des connecteurs qui omet d7 (jamais observé : la 708 capturée garde
+// d7 au retrait). Elle sert les autres disques à chaque cycle, sans cycle
+// d'emplacements en échec, et elle est relue au plus une fois de plus :
+// exporter démarré pendant un retrait, la carte est relue au cycle qui suit
+// le retour de d7 à la lisibilité ; carte lue avant la pose et 248 lue après
+// (même cycle), elle est relue au cycle suivant ; une absence durable
+// (disque derrière un expandeur) est acceptée après une confirmation.
+func TestCollectDiskDeclinedRereadsIncompleteMap(t *testing.T) {
+	ref := []module.NodeRef{{Path: "/dev/hwraid_exporter/aac0", Dev: 1}}
+	hba := aacraid.HBAInfo{AdapterNumber: 0, Bus: 1, VendorID: 0x9005, DeviceID: 0x028b, SubVendorID: 0x9005, SubSystemID: 0x0301}
+	type cycle struct {
+		removed, full bool
+		located       int
+		cmCalls       int
+	}
+	for name, cycles := range map[string][]cycle{
+		"démarrage pendant le retrait": {
+			{true, false, 7, 1}, // carte sans d7, d7 décliné
+			{true, false, 7, 1}, // toujours retiré : carte gardée
+			{false, true, 7, 1}, // pose : d7 lisible, absent de la carte gardée
+			{false, true, 8, 2}, // carte relue, complète
+			{false, true, 8, 2},
+		},
+		"pose entre la carte et la 248": {
+			{false, false, 7, 1}, // carte sans d7, d7 lisible
+			{false, true, 7, 1},  // carte servie, relue au cycle suivant
+			{false, true, 8, 2},
+			{false, true, 8, 2},
+		},
+		"absence durable": {
+			{false, false, 7, 1},
+			{false, false, 7, 1},
+			{false, false, 7, 2}, // confirmation : toujours sans d7
+			{false, false, 7, 2}, // acceptée : plus de relecture
+			{false, false, 7, 2},
+		},
+	} {
+		removed, full := false, false
+		d := &fakeDev{info: hba, sup: arcIo, paged: func(r aacraid.PagedRead, p, size uint32) ([]byte, error) {
+			if removed && r == aacraid.ReadDiskInfo && p == 7 {
+				return nil, fmt.Errorf("read 248: %w", aacraid.ErrOpenDeclined)
+			}
+			return referencePaged(r, p, size)
+		}, cmap: func() (aacraid.ConnectorMap, error) {
+			cm, err := referenceConnectorMap()
+			if err != nil || full {
+				return cm, err
+			}
+			var kept []aacraid.ConnectorEntry
+			for _, e := range cm.Entries {
+				if e.Disk != 7 {
+					kept = append(kept, e)
+				}
+			}
+			cm.Entries = kept
+			return cm, nil
+		}}
+		m := withDev(d, nil)
+		for n, c := range cycles {
+			removed, full = c.removed, c.full
+			res := m.Collect(context.Background(), card("0000:01:00.0", "0"), ref)
+			if !res.Collected[DiskLocationCollector] || len(res.DiskLocations) != c.located {
+				t.Errorf("%s, cycle %d : %d emplacements, %v", name, n, len(res.DiskLocations), res.Collected)
+			}
+			if d.cmCall != c.cmCalls {
+				t.Errorf("%s, cycle %d : %d lectures de la carte des connecteurs, %d attendues", name, n, d.cmCall, c.cmCalls)
+			}
+		}
+	}
+}
+
+// Corroboration d'un déclin : un disque n'est retenu que si chaque membre
+// qui le désigne (partitions de volumes différents) porte exactement le
+// drapeau mort ; reconstruction, membre normal ou bit inconnu empêchent la
+// conclusion ; hors set ou hors volume, rien.
+func TestDeadMembers(t *testing.T) {
+	c := func(ms ...aacraid.Member) aacraid.Container { return aacraid.Container{Members: ms} }
+	dead := uint32(aacraid.MemberDead)
+	cs := []aacraid.Container{
+		c(aacraid.Member{Disk: 1, Flags: dead}, aacraid.Member{Disk: 2, Flags: dead}),
+		c(aacraid.Member{Disk: 2, Flags: aacraid.MemberRebuilding}, aacraid.Member{Disk: 3, Flags: dead}),
+		c(aacraid.Member{Disk: 3, Flags: dead}, aacraid.Member{Disk: 4, Flags: dead}, aacraid.Member{Disk: aacraid.NoUID, Flags: dead}),
+		c(aacraid.Member{Disk: 6, Flags: dead | 0x8}, aacraid.Member{Disk: 7, Flags: dead}, aacraid.Member{Disk: 8, Flags: dead}),
+		c(aacraid.Member{Disk: 7, Flags: 0x8}, aacraid.Member{Disk: 8, Flags: 0}),
+	}
+	got := deadMembers(cs, map[uint32]bool{1: true, 2: true, 3: true, 5: true, 6: true, 7: true, 8: true})
+	if want := map[uint32]bool{1: true, 3: true}; !maps.Equal(got, want) {
+		t.Errorf("%v, attendu %v", got, want)
+	}
+}
+
+// Information incomplète (refus d'un autre objet, réponse non décodable par
+// exemple ; pas un échec d'échange) : un membre décliné et mort reste publié
+// en panne (« Failed ») et ses volumes dégradés ; un objet hors volume
+// décliné n'a pas d'état (peut ne pas être un disque). L'inventaire est en
+// échec à cause du refus, pas du déclin. Un échec d'échange après un déclin
+// arrête la carte pour le cycle : rien n'est publié, aucune lecture ne suit.
+func TestCollectDiskDeclinedWithRefusal(t *testing.T) {
+	ref := []module.NodeRef{{Path: "/dev/hwraid_exporter/aac0", Dev: 1}}
+	hba := aacraid.HBAInfo{AdapterNumber: 0, Bus: 1, VendorID: 0x9005, DeviceID: 0x028b, SubVendorID: 0x9005, SubSystemID: 0x0301}
+	refusal := errors.New("information refusée")
+	paged := func(after5 error) func(r aacraid.PagedRead, p, size uint32) ([]byte, error) {
+		return func(r aacraid.PagedRead, p, size uint32) ([]byte, error) {
+			switch {
+			case r == aacraid.ReadDiskList:
+				b, err := referencePaged(r, p, size)
+				if err != nil {
+					return nil, err
+				}
+				n := binary.LittleEndian.Uint32(b)
+				b = binary.LittleEndian.AppendUint32(append([]byte(nil), b[:4+4*n]...), 8)
+				binary.LittleEndian.PutUint32(b, n+1)
+				return b, nil
+			case r == aacraid.ReadDiskInfo && (p == 8 || p == 7):
+				return nil, fmt.Errorf("read 248: %w", aacraid.ErrOpenDeclined)
+			case r == aacraid.ReadDiskInfo && p == 5:
+				return nil, after5
+			}
+			b, err := referencePaged(r, p, size)
+			if err == nil && r == aacraid.ReadMemberList {
+				b = withMemberFlags(b, 7, aacraid.MemberDead)
+			}
+			return b, err
+		}
+	}
+	d := &fakeDev{info: hba, sup: arcIo, paged: paged(refusal)}
+	res := withDev(d, nil).Collect(context.Background(), card("0000:01:00.0", "0"), ref)
+	states := map[string]module.Disk{}
+	for _, dk := range res.Disks {
+		states[dk.ID] = dk
+	}
+	if _, ok := states["d8"]; ok || states["d7"] != (module.Disk{ID: "d7", State: "failed", VendorState: "Failed"}) || states["d5"].State != "online" || len(states) != 8 {
+		t.Errorf("disques %+v", res.Disks)
+	}
+	if got, want := volumeStates(res.Volumes), referenceVolumes("degraded"); !maps.Equal(got, want) {
+		t.Errorf("volumes %v, attendu %v", got, want)
+	}
+	if res.Collected[DiskInventoryCollector] || !res.Collected["disks"] || !errors.Is(res.CollectErr, refusal) || errors.Is(res.CollectErr, aacraid.ErrOpenDeclined) {
+		t.Errorf("collecteurs %v, erreur %v", res.Collected, res.CollectErr)
+	}
+	d = &fakeDev{info: hba, sup: arcIo, paged: paged(fmt.Errorf("read 248: %w", aacraid.ErrExchange))}
+	res = withDev(d, nil).Collect(context.Background(), card("0000:01:00.0", "0"), ref)
+	if res.Disks != nil || res.Volumes != nil || res.Collected["disks"] || !errors.Is(res.CollectErr, aacraid.ErrExchange) {
+		t.Errorf("échec d'échange après un déclin : %+v", res)
+	}
+	if last := d.seq[len(d.seq)-1]; last != "248-5" {
+		t.Errorf("commande après l'échec d'échange : %v", d.seq)
+	}
+}
+
+// Retrait puis pose sur la même instance, carte des connecteurs gardée : le
+// disque décliné reste dans la 247, la carte des connecteurs n'est ni
+// oubliée ni relue, les emplacements des autres disques restent publiés à
+// chaque cycle (sept au retrait, huit à la pose).
+func TestCollectDiskDeclinedKeepsConnectorMap(t *testing.T) {
+	ref := []module.NodeRef{{Path: "/dev/hwraid_exporter/aac0", Dev: 1}}
+	hba := aacraid.HBAInfo{AdapterNumber: 0, Bus: 1, VendorID: 0x9005, DeviceID: 0x028b, SubVendorID: 0x9005, SubSystemID: 0x0301}
+	removed := false
+	d := &fakeDev{info: hba, sup: arcIo, paged: func(r aacraid.PagedRead, p, size uint32) ([]byte, error) {
+		if removed && r == aacraid.ReadDiskInfo && p == 7 {
+			return nil, fmt.Errorf("read 248: %w", aacraid.ErrOpenDeclined)
+		}
+		return referencePaged(r, p, size)
+	}}
+	m := withDev(d, nil)
+	for cycle, rm := range []bool{false, true, true, false} {
+		removed = rm
+		res := m.Collect(context.Background(), card("0000:01:00.0", "0"), ref)
+		want := 8
+		if rm {
+			want = 7
+		}
+		if !res.Collected[DiskLocationCollector] || len(res.DiskLocations) != want || len(res.DiskInventory) != want {
+			t.Errorf("cycle %d (retiré %v) : %d emplacements, %d inventaires, %v", cycle, rm, len(res.DiskLocations), len(res.DiskInventory), res.Collected)
+		}
+	}
+	if d.cmCall != 1 {
+		t.Errorf("%d lectures de la carte des connecteurs, 1 attendue", d.cmCall)
 	}
 }
 

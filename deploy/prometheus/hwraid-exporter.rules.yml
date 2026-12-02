@@ -51,6 +51,51 @@ groups:
           summary: "Volume RAID {{ $labels.volume }} en reconstruction ({{ $labels.controller }})"
           description: "Redondance absente jusqu'à la fin de la reconstruction. Éviter toute intervention et toute coupure."
 
+      - alert: HwraidRebuildStalled
+        # Avancement d'une reconstruction inchangé depuis 2 h : la série
+        # existe maintenant et existait il y a 2 h (une reconstruction qui
+        # vient de commencer, ou une série absente pendant un trou de
+        # lecture, ne déclenche rien). L'avancement d'une reconstruction qui
+        # progresse change à chaque cycle (0,17 %/min observé sur un miroir
+        # de 8 To) ; 2 h laissent passer une pause de la carte sous forte
+        # charge à priorité basse sans attendre la fin d'une reconstruction
+        # de plusieurs heures. À adapter : plus long si les reconstructions
+        # tournent à priorité basse sur un hôte très chargé.
+        # La série doit exister à l'instant : une reconstruction abandonnée
+        # ou terminée, ou un exporter arrêté, ne garde pas l'alerte sur ses
+        # seuls échantillons passés. Limite acceptée : la présence continue
+        # sur 2 h n'est pas vérifiée (une nouvelle reconstruction qui
+        # repartirait au pourcentage exact de la précédente, dans la
+        # fenêtre, serait vue bloquée).
+        expr: |
+          changes(hwraid_task_progress_ratio{task="rebuild"}[2h]) == 0
+            and on (job, instance, controller, volume, task) hwraid_task_progress_ratio{task="rebuild"} offset 2h
+            and on (job, instance, controller, volume, task) hwraid_task_progress_ratio{task="rebuild"}
+        keep_firing_for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Reconstruction du volume {{ $labels.volume }} sans progression depuis 2 h ({{ $labels.controller }})"
+          description: "L'avancement de la reconstruction n'a pas changé depuis deux heures : tâche suspendue ou bloquée (erreurs de lecture sur un membre source, autre tâche prioritaire, carte). La redondance reste absente tant qu'elle n'aboutit pas. Vérifier l'état de la tâche avec l'outil du constructeur et le journal système."
+
+      - alert: HwraidRebuildRestarted
+        # L'avancement d'une reconstruction a reculé dans l'heure : elle est
+        # repartie d'un point antérieur (ou une nouvelle reconstruction du
+        # même volume a commencé). L'alerte s'éteint quand l'échantillon
+        # d'avant le recul sort de la fenêtre d'une heure (au plus une heure
+        # après le recul, moins si une collecte a manqué juste avant), ou
+        # dès que la série disparaît : une reconstruction terminée, ou un
+        # exporter arrêté, ne garde pas l'alerte sur ses seuls échantillons
+        # passés. Pas de keep_firing_for : la fenêtre en tient lieu.
+        expr: |
+          resets(hwraid_task_progress_ratio{task="rebuild"}[1h]) > 0
+            and on (job, instance, controller, volume, task) hwraid_task_progress_ratio{task="rebuild"}
+        labels:
+          severity: warning
+        annotations:
+          summary: "Reconstruction du volume {{ $labels.volume }} repartie en arrière ({{ $labels.controller }})"
+          description: "L'avancement de la reconstruction a reculé {{ $value }} fois dans l'heure : la tâche a redémarré, souvent après une erreur sur un disque ou une réinitialisation de la carte. Des reprises répétées empêchent la reconstruction d'aboutir. Vérifier l'outil du constructeur et le journal système (erreurs du disque neuf ou des membres sources)."
+
       - alert: HwraidVolumeRedundancyReduced
         expr: hwraid_volume_state{state=~"reduced_redundancy|reduced_redundancy_rebuilding"} == 1
         keep_firing_for: 10m
@@ -81,6 +126,44 @@ groups:
         annotations:
           summary: "Disque {{ $labels.disk }} en panne ({{ $labels.controller }})"
           description: "Disque déclaré en panne par la carte, membre d'un volume mais absent, ou périphérique qui n'est pas un disque désigné par un volume."
+
+      - alert: HwraidDiskReplaced
+        # Le numéro de disque d<n> a porté dans les dernières 24 h un autre
+        # numéro de série que celui du disque actuel : disque remplacé (ou
+        # numéro réutilisé par la carte pour un autre disque). Comparaison
+        # par numéro de série : une mise à jour du firmware ne compte pas ;
+        # un numéro de série vide (illisible) n'est jamais comparé. Une
+        # alerte par ancien disque (previous_serial, previous_model), avec
+        # les étiquettes du disque actuel. Événement ponctuel : l'alerte ne
+        # vit que 30 min après l'apparition du numéro de série actuel (absent
+        # 30 min plus tôt), pour ne pas être renvoyée à chaque
+        # repeat_interval d'Alertmanager ; la fenêtre de 24 h relie l'ancien
+        # disque au nouveau (retrait et pose jusqu'à 24 h d'écart). Elle se
+        # rate si Prometheus ou Alertmanager sont indisponibles pendant ces
+        # 30 min. topk : pendant un
+        # changement d'étiquettes, deux séries du même disque peuvent
+        # coexister le temps du lookback, sans marque de péremption
+        # (écriture distante). Limites acceptées : pendant ce chevauchement
+        # l'alerte peut manquer (les deux numéros sont alors « actuels ») ;
+        # avec trois disques en 24 h et un chevauchement, une alerte peut
+        # porter les étiquettes du mauvais disque actuel.
+        expr: |
+          max by (job, instance, controller, disk, previous_serial, previous_model) (
+            label_replace(label_replace(
+              max_over_time(hwraid_disk_info{serial!=""}[24h])
+                unless on (job, instance, controller, disk, serial) hwraid_disk_info,
+              "previous_serial", "$1", "serial", "(.*)"),
+              "previous_model", "$1", "model", "(.*)")
+          )
+            * on (job, instance, controller, disk) group_left (vendor, model, firmware, serial, wwn)
+              topk by (job, instance, controller, disk) (1, hwraid_disk_info{serial!=""})
+          and on (job, instance, controller, disk, serial)
+            (hwraid_disk_info unless on (job, instance, controller, disk, serial) hwraid_disk_info offset 30m)
+        labels:
+          severity: info
+        annotations:
+          summary: "Disque {{ $labels.disk }} remplacé : {{ $labels.previous_serial }} par {{ $labels.serial }} ({{ $labels.controller }})"
+          description: "Le numéro de disque {{ $labels.disk }} désignait {{ $labels.previous_model }} de numéro de série {{ $labels.previous_serial }} dans les dernières 24 h ; il désigne maintenant {{ $labels.model }} de numéro de série {{ $labels.serial }}. Confirmer que le remplacement était prévu, et suivre la reconstruction des volumes qui le contiennent. La carte peut réutiliser un numéro pour un disque posé à un autre emplacement : vérifier son emplacement."
 
       - alert: HwraidVolumeDisappeared
         # Volume vu dans les dernières 24 h, absent alors que la lecture des

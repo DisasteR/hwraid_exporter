@@ -124,6 +124,9 @@ type Module struct {
 	// connectors garde de même la carte des connecteurs (708), fixe tant que
 	// la carte n'est pas réinitialisée.
 	connectors map[string]keptMap
+	// confirming : identités dont la prochaine carte lue est une
+	// confirmation (keptMap.recheck).
+	confirming map[string]bool
 	// keyOf garde, par adresse PCI, la clé d'identité de la dernière
 	// collecte : quand elle change, les réponses gardées sous l'ancienne clé
 	// sont oubliées, pour qu'un retour à une identité antérieure (firmware
@@ -630,9 +633,10 @@ func (m *Module) collectConfig(r *module.Result, d reader, key string, h sysfs.S
 		return nil, false, a
 	}
 	var inv []aacraid.DiskInfo
+	var declined map[uint32]bool
 	var invErr error
 	if diskErr == nil {
-		inv, invErr = readInventory(d, present)
+		inv, declined, invErr = readInventory(d, present)
 		if a := exchange("disk inventory", invErr); a != nil {
 			return nil, false, a
 		}
@@ -687,7 +691,7 @@ func (m *Module) collectConfig(r *module.Result, d reader, key string, h sysfs.S
 	// disques présents. L'échec reste visible par le collecteur de
 	// l'inventaire.
 	if states {
-		m.publishStates(r, cs, present, inv, invErr == nil, caps)
+		m.publishStates(r, cs, present, inv, declined, invErr == nil, caps)
 	}
 	r.Collected[DiskInventoryCollector] = invErr == nil
 	if invErr != nil {
@@ -713,7 +717,7 @@ func (m *Module) collectConfig(r *module.Result, d reader, key string, h sysfs.S
 	if !connectors {
 		return cs, containersRead, nil
 	}
-	locs, err := m.locations(key, hard, fresh, cmErr)
+	locs, err := m.locations(key, present, hard, fresh, cmErr)
 	r.Collected[DiskLocationCollector] = err == nil
 	if err != nil {
 		r.CollectErr = errors.Join(r.CollectErr, fmt.Errorf("disk location: %w", err))
@@ -724,8 +728,15 @@ func (m *Module) collectConfig(r *module.Result, d reader, key string, h sysfs.S
 }
 
 // publishStates calcule les états des volumes et des disques à partir de la
-// configuration et des informations de disque lues (invOK : toutes lues).
-func (m *Module) publishStates(r *module.Result, cs []aacraid.Container, present []uint32, inv []aacraid.DiskInfo, invOK bool, caps aacraid.DiskCaps) {
+// configuration et des informations de disque lues (invOK : toutes lues,
+// declined : disques présents dont la carte décline l'information, en panne
+// comme chez l'outil de référence).
+func (m *Module) publishStates(r *module.Result, cs []aacraid.Container, present []uint32, inv []aacraid.DiskInfo, declined map[uint32]bool, invOK bool, caps aacraid.DiskCaps) {
+	// Un déclin corroboré porte déjà le drapeau mort de son membre : les
+	// volumes le comptent perdu sans autre preuve. Un déclin non corroboré
+	// garde l'état que donnent ses membres, dans les deux chemins.
+	all := declined
+	declined = deadMembers(cs, declined)
 	failed := map[uint32]bool{}
 	complete := invOK
 	for _, i := range inv {
@@ -747,7 +758,15 @@ func (m *Module) publishStates(r *module.Result, cs []aacraid.Container, present
 		for _, i := range inv {
 			byNum[i.Number] = i
 		}
-		r.Disks = diskStatesOf(aacraid.DiskStates(cs, present, byNum, caps))
+		st := aacraid.DiskStates(cs, present, byNum, declined, caps)
+		for n := range all {
+			if _, ok := st[n]; !ok {
+				if ds, ok := ev.Disks[n]; ok {
+					st[n] = aacraid.DiskStatus{State: ds}
+				}
+			}
+		}
+		r.Disks = diskStatesOf(st)
 		return
 	}
 	// Information absente, partielle ou incomplète : états déduits des
@@ -764,7 +783,41 @@ func (m *Module) publishStates(r *module.Result, cs []aacraid.Container, present
 			st[i.Number] = aacraid.DiskStatus{State: aacraid.DiskFailed}
 		}
 	}
+	for n := range declined {
+		st[n] = aacraid.DiskStatus{State: aacraid.DiskFailed, Vendor: "Failed"}
+	}
 	r.Disks = diskStatesOf(st)
+}
+
+// deadMembers rend les disques de set que désigne au moins un membre de
+// volume, chacun de ces membres portant exactement le drapeau mort (0x4).
+// Un déclin (0xe2) ne vaut panne qu'ainsi corroboré : seul cas observé
+// (membre d'un miroir retiré à chaud, déclin et drapeau mort ensemble).
+// Tout autre drapeau d'un membre qui le désigne (normal, reconstruction,
+// bit inconnu) empêche la conclusion : un membre en reconstruction désigne
+// un disque posé entre la 248 et la 249 du même cycle (numéro réutilisé),
+// un membre normal contredit le déclin, un bit inconnu n'établit rien.
+// Hors volume, l'objet décliné peut ne pas être un disque (fond de panier).
+// Dans ces cas, l'état vient des membres (Evaluate), et le cycle suivant
+// relit la 248.
+func deadMembers(cs []aacraid.Container, set map[uint32]bool) map[uint32]bool {
+	dead, contradicted := map[uint32]bool{}, map[uint32]bool{}
+	for _, c := range cs {
+		for _, m := range c.Members {
+			if m.Disk == aacraid.NoUID || !set[m.Disk] {
+				continue
+			}
+			if m.Flags == aacraid.MemberDead {
+				dead[m.Disk] = true
+			} else {
+				contradicted[m.Disk] = true
+			}
+		}
+	}
+	for n := range contradicted {
+		delete(dead, n)
+	}
+	return dead
 }
 
 func diskID(n uint32) string { return fmt.Sprintf("d%d", n) }
@@ -797,8 +850,8 @@ func osDevices(h sysfs.SCSIHost, inv []aacraid.DiskInfo) []module.DiskOSDevice {
 // de l'information de disque lue pendant le cycle : sinon la carte a changé
 // ou une réponse est incohérente, et aucun emplacement n'est publié. Un
 // disque sans entrée (derrière un expandeur) n'a pas d'emplacement publié.
-func (m *Module) locations(key string, inv []aacraid.DiskInfo, fresh *aacraid.ConnectorMap, readErr error) ([]module.DiskLocation, error) {
-	cm, err := m.connectorMap(key, inv, fresh, readErr)
+func (m *Module) locations(key string, present []uint32, inv []aacraid.DiskInfo, fresh *aacraid.ConnectorMap, readErr error) ([]module.DiskLocation, error) {
+	cm, err := m.connectorMap(key, present, inv, fresh, readErr)
 	if err != nil {
 		return nil, err
 	}
@@ -823,13 +876,32 @@ func (m *Module) locations(key string, inv []aacraid.DiskInfo, fresh *aacraid.Co
 type keptMap struct {
 	cm    aacraid.ConnectorMap
 	disks string
+	// unread : disques présents à la lecture de la carte, sans information
+	// lue (déclinée ou refusée) et sans entrée dans la carte. Si l'un d'eux
+	// redevient lisible (disque posé sous le même numéro, liste 247
+	// inchangée), la carte est relue au cycle suivant : elle a pu être lue
+	// pendant son absence.
+	unread map[uint32]bool
+	// recheck : la carte omettait un disque lisible à sa lecture ; elle est
+	// relue une fois au cycle suivant (disque posé entre la lecture de la
+	// carte et sa 248, au début du même cycle). Une carte relue pour l'une
+	// de ces deux raisons (confirmation) accepte une absence durable, par
+	// exemple un disque derrière un expandeur : aucune relecture ensuite.
+	// Limite acceptée (suivi par carte, non par disque) : un disque retiré
+	// revenu entre la lecture de confirmation et sa 248 n'est plus relu ;
+	// son emplacement manque jusqu'au prochain changement de la 247.
+	recheck bool
 }
 
-// diskSet résume l'ensemble des disques présents de l'inventaire.
-func diskSet(inv []aacraid.DiskInfo) string {
-	nums := make([]string, 0, len(inv))
-	for _, i := range inv {
-		nums = append(nums, strconv.FormatUint(uint64(i.Number), 10))
+// diskSet résume la liste des disques présents (247). Elle, et non les
+// disques dont l'information est lue : un disque retiré à chaud que la carte
+// garde dans sa liste mais dont elle décline l'information ne la change pas,
+// la carte des connecteurs reste valable pour les autres (le contrôle du
+// PHY, sur chaque information lue, attrape un disque déplacé).
+func diskSet(present []uint32) string {
+	nums := make([]string, 0, len(present))
+	for _, n := range present {
+		nums = append(nums, strconv.FormatUint(uint64(n), 10))
 	}
 	sort.Strings(nums)
 	return strings.Join(nums, ",")
@@ -838,18 +910,36 @@ func diskSet(inv []aacraid.DiskInfo) string {
 // connectorMap lit la carte des connecteurs une fois par carte et par nœud,
 // hors du verrou, et la relit quand l'ensemble des disques présents change
 // (disque ajouté ou retiré à chaud). Une lecture en échec n'est pas gardée.
-func (m *Module) connectorMap(key string, inv []aacraid.DiskInfo, fresh *aacraid.ConnectorMap, readErr error) (aacraid.ConnectorMap, error) {
-	set := diskSet(inv)
+func (m *Module) connectorMap(key string, present []uint32, inv []aacraid.DiskInfo, fresh *aacraid.ConnectorMap, readErr error) (aacraid.ConnectorMap, error) {
+	set := diskSet(present)
 	if readErr != nil {
 		return aacraid.ConnectorMap{}, readErr
 	}
 	if fresh != nil {
 		if key != "" { // key vide : rien n'est gardé
+			read := map[uint32]bool{}
+			for _, i := range inv {
+				read[i.Number] = true
+			}
+			unread := map[uint32]bool{}
+			for _, n := range present {
+				if _, ok := fresh.Locate(n); !ok && !read[n] {
+					unread[n] = true
+				}
+			}
+			missing := false
+			for _, i := range inv {
+				if _, ok := fresh.Locate(i.Number); !ok {
+					missing = true
+				}
+			}
 			m.mu.Lock()
 			if m.connectors == nil {
 				m.connectors = map[string]keptMap{}
 			}
-			m.connectors[key] = keptMap{cm: *fresh, disks: set}
+			confirmation := m.confirming[key]
+			delete(m.confirming, key)
+			m.connectors[key] = keptMap{cm: *fresh, disks: set, unread: unread, recheck: missing && !confirmation}
 			m.mu.Unlock()
 		}
 		return *fresh, nil
@@ -865,6 +955,23 @@ func (m *Module) connectorMap(key string, inv []aacraid.DiskInfo, fresh *aacraid
 		// suivant, avant la 247 comme l'outil, plutôt qu'après les 248.
 		m.forgetConnectorMap(key)
 		return aacraid.ConnectorMap{}, errors.New("disks changed since the connector map was read: read again next cycle")
+	}
+	// Carte à confirmer : servie pour ce cycle (les disques qu'elle contient
+	// gardent leur emplacement), relue au début du suivant.
+	reread := k.recheck
+	for _, i := range inv {
+		if k.unread[i.Number] {
+			reread = true
+		}
+	}
+	if reread {
+		m.mu.Lock()
+		delete(m.connectors, key)
+		if m.confirming == nil {
+			m.confirming = map[string]bool{}
+		}
+		m.confirming[key] = true
+		m.mu.Unlock()
 	}
 	return k.cm, nil
 }
@@ -895,19 +1002,27 @@ func (m *Module) forgetConnectorMap(key string) {
 // En cas d'erreur, readInventory rend aussi les réponses déjà lues et
 // vérifiées : elles ne servent pas à l'inventaire (tout ou rien), mais leur
 // bit de panne reste une preuve pour le calcul des états.
-func readInventory(d reader, nums []uint32) ([]aacraid.DiskInfo, error) {
+func readInventory(d reader, nums []uint32) ([]aacraid.DiskInfo, map[uint32]bool, error) {
 	// Dans l'ordre de la liste rendue par la carte, comme l'outil de
 	// référence (captures) : sur un échec d'échange, les mêmes disques ont
 	// été interrogés.
 	// Un refus (code, ou réponse rejetée par l'exporter) fait sauter ce
 	// disque et les suivants sont lus, comme chez l'outil ; un échec
-	// d'échange arrête la lecture aussitôt (l'outil abandonne).
+	// d'échange arrête la lecture aussitôt (l'outil abandonne). Un disque
+	// dont la carte décline l'information (code 0xe2) n'est pas un échec de
+	// lecture : il est rendu à part, sans information (l'outil l'affiche en
+	// panne).
 	out := make([]aacraid.DiskInfo, 0, len(nums))
+	declined := map[uint32]bool{}
 	var refused error
 	for _, n := range nums {
 		raw, err := d.ReadPaged(aacraid.ReadDiskInfo, n, 0, func([]byte) int { return aacraid.DiskInventoryNeed })
 		if stopsCard(err) {
-			return out, err
+			return out, declined, err
+		}
+		if errors.Is(err, aacraid.ErrOpenDeclined) {
+			declined[n] = true
+			continue
 		}
 		if err != nil {
 			refused = errors.Join(refused, err)
@@ -923,7 +1038,7 @@ func readInventory(d reader, nums []uint32) ([]aacraid.DiskInfo, error) {
 		}
 		out = append(out, i)
 	}
-	return out, refused
+	return out, declined, refused
 }
 
 // readContainers lit la chaîne des volumes, à partir du comptage lu à

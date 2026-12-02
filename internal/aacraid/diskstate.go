@@ -61,8 +61,11 @@ func memberRoles(containers []Container) map[uint32]memberRole {
 // panne. Un périphérique qui n'est pas un disque (HardDrive) désigné par un
 // membre ou portant le bit de secours est en panne (l'outil de référence le
 // remplace par un disque « manquant ») ; sinon il n'a pas d'état de disque.
-// Un disque présent absent de inv n'a pas d'état.
-func DiskStates(containers []Container, present []uint32, inv map[uint32]DiskInfo, caps DiskCaps) map[uint32]DiskStatus {
+// Un disque présent absent de inv n'a pas d'état, sauf si la carte décline
+// son information (declined, code 0xe2, déclin que l'appelant a corroboré
+// par un membre mort) et qu'un membre le désigne : il est en panne, comme
+// chez l'outil de référence (seul cas observé).
+func DiskStates(containers []Container, present []uint32, inv map[uint32]DiskInfo, declined map[uint32]bool, caps DiskCaps) map[uint32]DiskStatus {
 	roles := memberRoles(containers)
 	out := map[uint32]DiskStatus{}
 	isPresent := map[uint32]bool{}
@@ -70,6 +73,8 @@ func DiskStates(containers []Container, present []uint32, inv map[uint32]DiskInf
 		isPresent[n] = true
 		i, ok := inv[n]
 		switch {
+		case !ok && declined[n] && roles[n].member:
+			out[n] = DiskStatus{DiskFailed, "Failed"}
 		case !ok:
 		case i.HardDrive():
 			out[n] = diskState(i, roles[n], caps)

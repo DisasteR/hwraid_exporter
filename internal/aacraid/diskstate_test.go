@@ -65,7 +65,7 @@ func TestDiskStateRules(t *testing.T) {
 func TestDiskStatesPresentAndMissing(t *testing.T) {
 	v := vol(1, 3, ok, rbd) // disques 100 et 101
 	inv := map[uint32]DiskInfo{100: {Number: 100, Status68: 0x70}, 7: {Number: 7, Status68: 0x74}}
-	got := DiskStates([]Container{v}, []uint32{100, 7}, inv, DiskCaps{NativeKnown: true})
+	got := DiskStates([]Container{v}, []uint32{100, 7}, inv, nil, DiskCaps{NativeKnown: true})
 	want := map[uint32]DiskStatus{100: {"online", "Online"}, 7: {"spare", "Hot Spare"}, 101: {"failed", "Failed"}}
 	if len(got) != len(want) {
 		t.Fatalf("%+v", got)
@@ -84,7 +84,7 @@ func TestDiskStatesNotHardDrive(t *testing.T) {
 	v := vol(1, 3, ok, ok) // disques 100 et 101
 	for _, other := range []DiskInfo{{Number: 101, Status68: 0x70, Qualifier: 0x0d}, {Number: 101, Status68: 0x70, Status81: 0x80}} {
 		inv := map[uint32]DiskInfo{100: {Number: 100, Status68: 0x70}, 101: other, 7: other}
-		got := DiskStates([]Container{v}, []uint32{100, 101, 7}, inv, DiskCaps{JBOD: true, NativeKnown: true})
+		got := DiskStates([]Container{v}, []uint32{100, 101, 7}, inv, nil, DiskCaps{JBOD: true, NativeKnown: true})
 		if got[101] != (DiskStatus{"failed", "Failed"}) || got[100] != (DiskStatus{"online", "Online"}) {
 			t.Errorf("%+v : %+v", other, got)
 		}
@@ -96,13 +96,22 @@ func TestDiskStatesNotHardDrive(t *testing.T) {
 		spare := other
 		spare.Number, spare.Status68 = 7, 0x74
 		inv[7] = spare
-		if st := DiskStates([]Container{v}, []uint32{100, 101, 7}, inv, DiskCaps{NativeKnown: true}); st[7] != (DiskStatus{"failed", "Failed"}) {
+		if st := DiskStates([]Container{v}, []uint32{100, 101, 7}, inv, nil, DiskCaps{NativeKnown: true}); st[7] != (DiskStatus{"failed", "Failed"}) {
 			t.Errorf("autre périphérique secours : %+v", st)
 		}
 	}
 	// Disque présent absent de l'inventaire : pas d'état.
-	if st := DiskStates(nil, []uint32{5}, map[uint32]DiskInfo{}, DiskCaps{}); len(st) != 0 {
+	if st := DiskStates(nil, []uint32{5}, map[uint32]DiskInfo{}, nil, DiskCaps{}); len(st) != 0 {
 		t.Errorf("disque sans inventaire : %+v", st)
+	}
+	// Disque présent dont la carte décline l'information (0xe2) et qu'un
+	// membre désigne : en panne, comme l'outil de référence. Décliné hors
+	// volume (6) : pas d'état (peut ne pas être un disque). Décliné absent
+	// de la liste des présents (9) : pas inventé.
+	declined := map[uint32]bool{5: true, 6: true, 9: true}
+	mirror := Container{Members: []Member{{Disk: 5}, {Disk: 9}}}
+	if st := DiskStates([]Container{mirror}, []uint32{5, 6}, map[uint32]DiskInfo{}, declined, DiskCaps{}); len(st) != 2 || st[5] != (DiskStatus{"failed", "Failed"}) || st[9] != (DiskStatus{"failed", "Failed"}) {
+		t.Errorf("disque décliné : %+v", st)
 	}
 	if !(DiskInfo{}).HardDrive() || (DiskInfo{Qualifier: 0x01}).HardDrive() || !(DiskInfo{Qualifier: 0xe0}).HardDrive() || (DiskInfo{Status81: 0x80}).HardDrive() {
 		t.Error("règle du disque mal lue")

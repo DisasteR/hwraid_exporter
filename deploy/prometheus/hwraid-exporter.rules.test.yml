@@ -1270,3 +1270,146 @@ tests:
             exp_annotations:
               summary: "Cache d'écriture actif sans protection, volume v1 (serial:C)"
               description: "Le cache d'écriture du volume est actif alors que son module de protection est absent, en panne, en charge ou non prêt, ou en maintenance (batterie) : une coupure de courant, ou un redémarrage sans vidage du cache, perd les écritures en attente. Régler le cache en mode « seulement si protégé » (Adaptec : ARCCONF SETCACHE … wbb) ou le désactiver, puis vérifier sur chaque volume concerné, dans ARCCONF relu après le changement, « Write-cache status: Off » (un relevé de l'exporter peut dater d'avant le changement). Avant tout redémarrage, suivre le guide de déploiement (limite du pilote aacraid)."
+
+  # Reconstruction : b3 progresse 30 min puis reste à 0,31 ; b4 est figée
+  # depuis son apparition, il y a moins de deux heures ; b5 progresse sans
+  # arrêt ; b7 est figée puis disparaît (tâche abandonnée) avant l'échéance.
+  # Seule b3 est bloquée, une fois les deux heures sans changement écoulées.
+  - interval: 1m
+    input_series:
+      - series: 'hwraid_task_progress_ratio{controller="serial:A",volume="b3",task="rebuild"}'
+        values: '0+0.01x30 0.31x180'
+      - series: 'hwraid_task_progress_ratio{controller="serial:A",volume="b4",task="rebuild"}'
+        values: '_x70 0.5x140'
+      - series: 'hwraid_task_progress_ratio{controller="serial:A",volume="b5",task="rebuild"}'
+        values: '0+0.001x210'
+      - series: 'hwraid_task_progress_ratio{controller="serial:A",volume="b6",task="verify"}'
+        values: '0.2x210'
+      - series: 'hwraid_task_progress_ratio{controller="serial:A",volume="b7",task="rebuild"}'
+        values: '_x30 0.3x100 stale'
+    alert_rule_test:
+      - eval_time: 145m
+        alertname: HwraidRebuildStalled
+        exp_alerts: []
+      - eval_time: 155m
+        alertname: HwraidRebuildStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, controller: "serial:A", volume: "b3", task: rebuild}
+            exp_annotations:
+              summary: "Reconstruction du volume b3 sans progression depuis 2 h (serial:A)"
+              description: "L'avancement de la reconstruction n'a pas changé depuis deux heures : tâche suspendue ou bloquée (erreurs de lecture sur un membre source, autre tâche prioritaire, carte). La redondance reste absente tant qu'elle n'aboutit pas. Vérifier l'état de la tâche avec l'outil du constructeur et le journal système."
+      - eval_time: 155m
+        alertname: HwraidRebuildRestarted
+        exp_alerts: []
+
+  # Reconstruction qui recule à 40 min (de 0,40 à 0,05), puis progresse :
+  # alerte pendant l'heure qui suit le recul. b4 recule après un trou de
+  # lecture (série absente 5 min). b5 recule puis se termine (série
+  # retirée) : plus d'alerte.
+  - interval: 1m
+    input_series:
+      - series: 'hwraid_task_progress_ratio{controller="serial:A",volume="b3",task="rebuild"}'
+        values: '0+0.01x40 0.05+0.01x90'
+      - series: 'hwraid_task_progress_ratio{controller="serial:A",volume="b4",task="rebuild"}'
+        values: '0.2+0.01x20 _x5 0.01+0.01x60'
+      - series: 'hwraid_task_progress_ratio{controller="serial:A",volume="b5",task="rebuild"}'
+        values: '0.5x10 0.1x10 stale'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: HwraidRebuildRestarted
+        exp_alerts:
+          - exp_labels: {severity: warning, controller: "serial:A", volume: "b4", task: rebuild}
+            exp_annotations:
+              summary: "Reconstruction du volume b4 repartie en arrière (serial:A)"
+              description: "L'avancement de la reconstruction a reculé 1 fois dans l'heure : la tâche a redémarré, souvent après une erreur sur un disque ou une réinitialisation de la carte. Des reprises répétées empêchent la reconstruction d'aboutir. Vérifier l'outil du constructeur et le journal système (erreurs du disque neuf ou des membres sources)."
+      - eval_time: 45m
+        alertname: HwraidRebuildRestarted
+        exp_alerts:
+          - exp_labels: {severity: warning, controller: "serial:A", volume: "b3", task: rebuild}
+            exp_annotations:
+              summary: "Reconstruction du volume b3 repartie en arrière (serial:A)"
+              description: "L'avancement de la reconstruction a reculé 1 fois dans l'heure : la tâche a redémarré, souvent après une erreur sur un disque ou une réinitialisation de la carte. Des reprises répétées empêchent la reconstruction d'aboutir. Vérifier l'outil du constructeur et le journal système (erreurs du disque neuf ou des membres sources)."
+          - exp_labels: {severity: warning, controller: "serial:A", volume: "b4", task: rebuild}
+            exp_annotations:
+              summary: "Reconstruction du volume b4 repartie en arrière (serial:A)"
+              description: "L'avancement de la reconstruction a reculé 1 fois dans l'heure : la tâche a redémarré, souvent après une erreur sur un disque ou une réinitialisation de la carte. Des reprises répétées empêchent la reconstruction d'aboutir. Vérifier l'outil du constructeur et le journal système (erreurs du disque neuf ou des membres sources)."
+      - eval_time: 105m
+        alertname: HwraidRebuildRestarted
+        exp_alerts: []
+      - eval_time: 105m
+        alertname: HwraidRebuildStalled
+        exp_alerts: []
+
+  # Remplacement de d7 : ancien disque (série S1) retiré à 10 min, inventaire
+  # absent 5 min, disque neuf (S2) sous le même numéro à 15 min, puis S2
+  # remplacé à son tour par S4 à 1 h : une alerte par ancien disque, pendant
+  # les 30 min qui suivent l'apparition du disque actuel, puis plus rien.
+  # d3 change de firmware (même série) : pas un remplacement. d5 a un numéro
+  # de série illisible (vide) puis lu, d6 l'inverse : pas un remplacement.
+  # d2 : retrait à 2 h, inventaire absent 6 h (au-delà de la borne de
+  # 30 min), pose sous le même numéro à 8 h : alerte à la pose.
+  - interval: 5m
+    input_series:
+      - series: 'hwraid_disk_info{controller="serial:A",disk="d7",vendor="ATA",model="M1",firmware="F1",serial="S1",wwn="0x1"}'
+        values: '1x1 stale'
+      - series: 'hwraid_disk_info{controller="serial:A",disk="d7",vendor="ATA",model="M2",firmware="F2",serial="S2",wwn="0x2"}'
+        values: '_x3 1x8 stale'
+      - series: 'hwraid_disk_info{controller="serial:A",disk="d7",vendor="ATA",model="M2",firmware="F2",serial="S4",wwn="0x4"}'
+        values: '_x12 1x400'
+      - series: 'hwraid_disk_info{controller="serial:A",disk="d3",vendor="ATA",model="M1",firmware="F1",serial="S3",wwn="0x3"}'
+        values: '1x10 stale'
+      - series: 'hwraid_disk_info{controller="serial:A",disk="d3",vendor="ATA",model="M1",firmware="F9",serial="S3",wwn="0x3"}'
+        values: '_x10 1x400'
+      - series: 'hwraid_disk_info{controller="serial:A",disk="d5",vendor="ATA",model="M1",firmware="F1",serial="",wwn=""}'
+        values: '1x5 stale'
+      - series: 'hwraid_disk_info{controller="serial:A",disk="d5",vendor="ATA",model="M1",firmware="F1",serial="S5",wwn="0x5"}'
+        values: '_x6 1x400'
+      - series: 'hwraid_disk_info{controller="serial:A",disk="d6",vendor="ATA",model="M1",firmware="F1",serial="S6",wwn="0x6"}'
+        values: '1x5 stale'
+      - series: 'hwraid_disk_info{controller="serial:A",disk="d6",vendor="ATA",model="M1",firmware="F1",serial="",wwn=""}'
+        values: '_x6 1x400'
+      - series: 'hwraid_disk_info{controller="serial:A",disk="d2",vendor="ATA",model="M1",firmware="F1",serial="S7",wwn="0x7"}'
+        values: '1x24 stale'
+      - series: 'hwraid_disk_info{controller="serial:A",disk="d2",vendor="ATA",model="M2",firmware="F2",serial="S8",wwn="0x8"}'
+        values: '_x96 1x200'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: HwraidDiskReplaced
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: HwraidDiskReplaced
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: HwraidDiskReplaced
+        exp_alerts:
+          - exp_labels: {severity: info, controller: "serial:A", disk: "d7", vendor: "ATA", model: "M2", firmware: "F2", serial: "S2", wwn: "0x2", previous_serial: "S1", previous_model: "M1"}
+            exp_annotations:
+              summary: "Disque d7 remplacé : S1 par S2 (serial:A)"
+              description: "Le numéro de disque d7 désignait M1 de numéro de série S1 dans les dernières 24 h ; il désigne maintenant M2 de numéro de série S2. Confirmer que le remplacement était prévu, et suivre la reconstruction des volumes qui le contiennent. La carte peut réutiliser un numéro pour un disque posé à un autre emplacement : vérifier son emplacement."
+      - eval_time: 50m
+        alertname: HwraidDiskReplaced
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: HwraidDiskReplaced
+        exp_alerts:
+          - exp_labels: {severity: info, controller: "serial:A", disk: "d7", vendor: "ATA", model: "M2", firmware: "F2", serial: "S4", wwn: "0x4", previous_serial: "S1", previous_model: "M1"}
+            exp_annotations:
+              summary: "Disque d7 remplacé : S1 par S4 (serial:A)"
+              description: "Le numéro de disque d7 désignait M1 de numéro de série S1 dans les dernières 24 h ; il désigne maintenant M2 de numéro de série S4. Confirmer que le remplacement était prévu, et suivre la reconstruction des volumes qui le contiennent. La carte peut réutiliser un numéro pour un disque posé à un autre emplacement : vérifier son emplacement."
+          - exp_labels: {severity: info, controller: "serial:A", disk: "d7", vendor: "ATA", model: "M2", firmware: "F2", serial: "S4", wwn: "0x4", previous_serial: "S2", previous_model: "M2"}
+            exp_annotations:
+              summary: "Disque d7 remplacé : S2 par S4 (serial:A)"
+              description: "Le numéro de disque d7 désignait M2 de numéro de série S2 dans les dernières 24 h ; il désigne maintenant M2 de numéro de série S4. Confirmer que le remplacement était prévu, et suivre la reconstruction des volumes qui le contiennent. La carte peut réutiliser un numéro pour un disque posé à un autre emplacement : vérifier son emplacement."
+      - eval_time: 2h
+        alertname: HwraidDiskReplaced
+        exp_alerts: []
+      - eval_time: 8h10m
+        alertname: HwraidDiskReplaced
+        exp_alerts:
+          - exp_labels: {severity: info, controller: "serial:A", disk: "d2", vendor: "ATA", model: "M2", firmware: "F2", serial: "S8", wwn: "0x8", previous_serial: "S7", previous_model: "M1"}
+            exp_annotations:
+              summary: "Disque d2 remplacé : S7 par S8 (serial:A)"
+              description: "Le numéro de disque d2 désignait M1 de numéro de série S7 dans les dernières 24 h ; il désigne maintenant M2 de numéro de série S8. Confirmer que le remplacement était prévu, et suivre la reconstruction des volumes qui le contiennent. La carte peut réutiliser un numéro pour un disque posé à un autre emplacement : vérifier son emplacement."
+      - eval_time: 9h
+        alertname: HwraidDiskReplaced
+        exp_alerts: []
