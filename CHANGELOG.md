@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.1 — 2026-12-02
+
+Upgrade notes: the binary is the same as in v0.6.0, byte for byte; no metric, rule or configuration change. Updating a running deployment is not needed.
+
+- Image: SBOM and build provenance attached (`docker buildx imagetools inspect ghcr.io/disaster/hwraid_exporter:v0.6.1 --format '{{json .SBOM}}'`), labels `org.opencontainers.image.title` and `licenses` added. The image is built and tested in a registry inside the release job, and only that digest is copied to ghcr.io.
+- Release: `.github/workflows/release.yml` and `scripts/publication.sh`; run by hand, the workflow rehearses every step without publishing. The GitHub release keeps the same files (binary, licences, systemd unit, `SHA256SUMS`).
+
 ## v0.6.0 — 2026-11-27
 
 Upgrade notes: one new series, `hwraid_disk_link_speed_bps{controller, disk}` (bits per second, published only for a recognized nominal code; 6 Gb/s on the reference card). No new command, no new collector, no rule change.
