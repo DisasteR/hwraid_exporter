@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.6.2 — 2026-12-02
 
 Upgrade notes: a volume member that the card still lists, declines to describe and marks dead (seen after a hot removal) is now published `failed`, so `HwraidDiskFailed` fires for it, and the other disks keep their inventory and location while it is out. The kept connector map (708) is now re-read when the card's list of present disks changes, or when it misses a disk that becomes or is readable (bounded: at most one extra read, then a lasting absence is accepted).
 
