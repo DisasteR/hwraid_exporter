@@ -69,7 +69,7 @@ jobs:
             sh -ec 'grep -E "^Cap(Eff|Bnd)" /proc/self/status; for t in /t/*.test; do HWRAID_REQUIRE_ROOT_TESTS=1 "$t" -test.v -test.count=1; done'
 
       - name: Vulnérabilités connues
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
       - name: Binaire statique
         run: |
