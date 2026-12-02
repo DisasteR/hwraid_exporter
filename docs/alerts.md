@@ -83,7 +83,7 @@ Les règles du cache d'écriture évaluent chaque volume, membres d'un assemblag
 Avec l'image officielle de Prometheus :
 
 ```bash
-cd deploy/prometheus && docker run --rm --network none -v "$PWD":/r:ro -w /r --entrypoint promtool prom/prometheus:v3.7.3 test rules hwraid-exporter.rules.test.yml
+cd deploy/prometheus && docker run --rm --network none -v "$PWD":/r:ro -w /r --entrypoint promtool prom/prometheus:v3.16.0 test rules hwraid-exporter.rules.test.yml
 ```
 
 Les tests couvrent : la survie d'une alerte de panne à un trou de lecture, l'absence d'alerte sur un état « dégradé » ou « en panne » passager, le passage de « dégradé » à « en reconstruction », les pannes de disque et de volume, la charge normale du module de protection sans alerte, la péremption adaptée à l'intervalle (60 s et 600 s), deux hôtes au même identifiant de contrôleur, la lecture jamais réussie, l'intervalle trop long, la disparition d'un volume (encore signalée 30 minutes après, pas pendant une lecture en échec), la disparition d'un contrôleur (pas pendant une découverte en échec ni sur une mise à jour du firmware), la découverte en échec, la collecte jamais publiée, l'exporter injoignable, l'absence de tout exporter, la fin de l'alerte de protection du cache quand le module est retiré, et pour chaque autre alerte son déclenchement après le délai puis son retour à la normale. Chaque cas a été vérifié en réintroduisant le défaut qu'il couvre.

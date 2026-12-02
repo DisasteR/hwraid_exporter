@@ -1,18 +1,22 @@
 # Copyright 2026 Benjamin Saiz
 # SPDX-License-Identifier: Apache-2.0
 # Mises à jour des dépendances épinglées : module Go, image de compilation
-# (version et empreinte) et actions GitHub (empreintes). Les images utilisées
-# dans les étapes de CI (prom/prometheus, alpine) ne sont pas suivies : à
-# mettre à jour à la main.
+# (version et empreinte) et actions GitHub (empreintes). Mineures et correctifs
+# groupés ; une majeure arrive seule. Les modules et les actions attendent
+# 7 jours après publication (cooldown) ; les mises à jour de sécurité ne sont
+# pas concernées. Les images utilisées dans les étapes de CI (promtool,
+# ALPINE_IMAGE de ci.yml) ne sont pas suivies : à mettre à jour à la main.
 version: 2
 updates:
   - package-ecosystem: gomod
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       go:
-        patterns: ["*"]
+        update-types: [minor, patch]
 
   - package-ecosystem: docker
     directory: /
@@ -23,6 +27,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       actions:
-        patterns: ["*"]
+        update-types: [minor, patch]

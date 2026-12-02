@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+# Image d'exécution des essais en conteneur, hors Dependabot : à mettre à
+# jour à la main, avec celle de promtool (étape « Règles d'alerte »).
+env:
+  ALPINE_IMAGE: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -36,7 +41,7 @@ jobs:
         run: sh tools/fibcap/test.sh
 
       - name: Règles d'alerte (promtool)
-        run: docker run --rm --network none -v "$PWD/deploy/prometheus":/r:ro -w /r --entrypoint promtool prom/prometheus:v3.7.3@sha256:49214755b6153f90a597adcbff0252cc61069f8ab69ce8411285cd4a560e8038 test rules hwraid-exporter.rules.test.yml
+        run: docker run --rm --network none -v "$PWD/deploy/prometheus":/r:ro -w /r --entrypoint promtool prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06 test rules hwraid-exporter.rules.test.yml
 
       - name: Vet
         run: go vet ./...
@@ -60,7 +65,7 @@ jobs:
             --cap-drop ALL --cap-add MKNOD --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add SYS_RAWIO \
             --device-cgroup-rule 'c *:* r' --security-opt no-new-privileges \
             --tmpfs /tmp:rw,exec,dev,size=64m \
-            -v "$PWD/dist/roottests:/t:ro" alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc \
+            -v "$PWD/dist/roottests:/t:ro" "$ALPINE_IMAGE" \
             sh -ec 'grep -E "^Cap(Eff|Bnd)" /proc/self/status; for t in /t/*.test; do HWRAID_REQUIRE_ROOT_TESTS=1 "$t" -test.v -test.count=1; done'
 
       - name: Vulnérabilités connues
@@ -121,16 +126,15 @@ jobs:
         run: |
           CGO_ENABLED=0 go build -o dist/ioplprobe ./tools/ioplprobe
           prof="$PWD/deploy/docker/seccomp.json"
-          img=alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
-          echo "profil par défaut : $(docker run --rm --cap-drop ALL --cap-add SYS_RAWIO -v "$PWD/dist/ioplprobe:/p:ro" $img /p)"
-          out=$(docker run --rm --cap-drop ALL --cap-add SYS_RAWIO --security-opt seccomp="$prof" -v "$PWD/dist/ioplprobe:/p:ro" $img /p)
+          echo "profil par défaut : $(docker run --rm --cap-drop ALL --cap-add SYS_RAWIO -v "$PWD/dist/ioplprobe:/p:ro" "$ALPINE_IMAGE" /p)"
+          out=$(docker run --rm --cap-drop ALL --cap-add SYS_RAWIO --security-opt seccomp="$prof" -v "$PWD/dist/ioplprobe:/p:ro" "$ALPINE_IMAGE" /p)
           echo "profil de l'exporter : $out"
           case "$out" in denied*) ;; *) echo "iopl permis sous le profil de l'exporter" >&2; exit 1 ;; esac
           docker run -d --name hwsc --read-only \
             --cap-drop ALL --cap-add MKNOD --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add SYS_RAWIO \
             --device-cgroup-rule 'c *:* r' --security-opt no-new-privileges --security-opt seccomp="$prof" \
             -p 127.0.0.1:9801:9799 -v "$PWD/dist/hwraid-exporter:/hwraid-exporter:ro" \
-            $img /hwraid-exporter serve --listen 0.0.0.0:9799 --interval 2s
+            "$ALPINE_IMAGE" /hwraid-exporter serve --listen 0.0.0.0:9799 --interval 2s
           for i in $(seq 1 20); do curl -fsS http://127.0.0.1:9801/metrics > sc.txt 2>/dev/null && grep -q '^hwraid_snapshot_ready 1$' sc.txt && break; sleep 0.5; done
           docker logs hwsc
           grep -qx 'hwraid_snapshot_ready 1' sc.txt
@@ -145,7 +149,7 @@ jobs:
             --cap-drop ALL --cap-add MKNOD --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add SYS_RAWIO \
             --device-cgroup-rule 'c *:* r' --security-opt no-new-privileges \
             -p 127.0.0.1:9800:9799 -v "$PWD/dist/hwraid-exporter:/hwraid-exporter:ro" \
-            alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc /hwraid-exporter serve --listen 0.0.0.0:9799 --interval 2s
+            "$ALPINE_IMAGE" /hwraid-exporter serve --listen 0.0.0.0:9799 --interval 2s
           for i in $(seq 1 20); do curl -fsS http://127.0.0.1:9800/metrics > cmetrics.txt 2>/dev/null && grep -q '^hwraid_snapshot_ready 1$' cmetrics.txt && break; sleep 0.5; done
           docker logs hw; cat cmetrics.txt
           grep -qx 'hwraid_snapshot_ready 1' cmetrics.txt
