@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Build: Go 1.27.5 (`go.mod` and the build image), which fixes GO-2026-7052 (`net/http`, CPU use when a reverse proxy forwards many trailers) and GO-2026-7038 (`encoding/json`, memory use when decoding). `govulncheck` reports both as reachable from the exporter through the HTTP server and the JSON encoder of `discover`; the exporter serves plain HTTP (no HTTP/2 negotiated), uses no reverse proxy and decodes no JSON. Released binaries up to v0.6.2 are built with Go 1.27.4.
+
 ## v0.6.2 — 2026-12-02
 
 Upgrade notes: a volume member that the card still lists, declines to describe and marks dead (seen after a hot removal) is now published `failed`, so `HwraidDiskFailed` fires for it, and the other disks keep their inventory and location while it is out. The kept connector map (708) is now re-read when the card's list of present disks changes, or when it misses a disk that becomes or is readable (bounded: at most one extra read, then a lasting absence is accepted).
