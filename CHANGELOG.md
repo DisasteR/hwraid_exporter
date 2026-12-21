@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.6.3 — 2026-12-21
+
+Upgrade notes: the exporter's code is the same as in v0.6.2; the binary is rebuilt with Go 1.27.5 and `golang.org/x/sys` 0.51.0. No metric, rule or configuration change. Updating replaces a binary built with Go 1.27.4, which carries the two standard library vulnerabilities below.
 
 - Build: Go 1.27.5 (`go.mod` and the build image), which fixes GO-2026-7052 (`net/http`, CPU use when a reverse proxy forwards many trailers) and GO-2026-7038 (`encoding/json`, memory use when decoding). `govulncheck` reports both as reachable from the exporter through the HTTP server and the JSON encoder of `discover`; the exporter serves plain HTTP (no HTTP/2 negotiated), uses no reverse proxy and decodes no JSON. Released binaries up to v0.6.2 are built with Go 1.27.4.
+- Dependencies: `golang.org/x/sys` 0.51.0 (was 0.50.0); `govulncheck` reports no vulnerability in it for the exporter.
 
 ## v0.6.2 — 2026-12-02
 
